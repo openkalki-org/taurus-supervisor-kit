@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""kit-mistake: the mistake log (state/MISTAKES.md) with a "seen" count.
+
+The rule: the FIRST time a mistake happens, log it. The SECOND time
+(seen >= 2), it must become a script check (a file under bin/ or a test),
+not another sentence in the prompt. Until a check is linked, kit-brief and
+kit-scorecard flag it as OPEN.
+
+Examples:
+  kit-mistake add --what "Said a job was done before checking the output" \
+                  --cause "no proof step" --found-by founder
+  kit-mistake seen M-0002 --note "again on the export job"
+  kit-mistake check M-0002 --check bin/kit-job          # link the script check
+  kit-mistake list                                       # flags seen>=2 with no check
+Exit codes for `list --strict`: 1 if any mistake has seen >= 2 and no check.
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+FILE = "MISTAKES.md"
+
+
+def open_repeats(entries):
+    return [e for e in entries
+            if K.seen_count(e["meta"]) >= 2 and e["meta"].get("check", "none") == "none"]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-mistake", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add", help="log a new mistake (seen = 1)")
+    a.add_argument("--what", required=True)
+    a.add_argument("--cause", default="unknown")
+    a.add_argument("--found-by", default="unknown", help="who noticed first (human / supervisor / script)")
+    s = sub.add_parser("seen", help="it happened again: seen += 1")
+    s.add_argument("id")
+    s.add_argument("--note", default="")
+    c = sub.add_parser("check", help="link the script check that now prevents it")
+    c.add_argument("id")
+    c.add_argument("--check", required=True, help="path of the script/test, relative to KIT_HOME or absolute")
+    ls = sub.add_parser("list")
+    ls.add_argument("--strict", action="store_true", help="exit 1 if a repeat has no check")
+    args = ap.parse_args()
+    fp = K.state(FILE)
+
+    if args.cmd == "add":
+        with K.write_lock("mistakes"):
+            entries = K.parse_entries(fp)
+            mid = K.next_id("M", entries)
+            meta = {"seen": "1", "first": K.now_s(), "last": K.now_s(),
+                    "found-by": K.one_line(args.found_by), "check": "none"}
+            K.append_block(fp, "\n".join([K.header(mid, meta),
+                                          "What: " + K.one_line(args.what),
+                                          "Cause: " + K.one_line(args.cause)]))
+        print(f"{mid} logged (seen 1). If it happens again, it must become a script check.")
+        return 0
+
+    if args.cmd in ("seen", "check"):
+        with K.write_lock("mistakes"):
+            entries = {e["id"]: e for e in K.parse_entries(fp)}
+            e = entries.get(args.id)
+            if not e:
+                K.die(f"{args.id} not found")
+            meta = dict(e["meta"])
+            if args.cmd == "seen":
+                meta["seen"] = str(K.seen_count(meta) + 1)
+                meta["last"] = K.now_s()
+                K.replace_header(fp, args.id, K.header(args.id, meta))
+                if args.note:
+                    # append a dated note line to the end of this entry
+                    with open(fp, encoding="utf-8") as f:
+                        lines = f.read().split("\n")
+                    idx = next(i for i, ln in enumerate(lines) if ln.startswith(f"## {args.id} "))
+                    j = idx + 1
+                    while j < len(lines) and not lines[j].startswith("## "):
+                        j += 1
+                    while j > idx + 1 and not lines[j - 1].strip():
+                        j -= 1
+                    lines.insert(j, f"Seen again {K.now_s()}: {K.one_line(args.note)}")
+                    with open(fp, "w", encoding="utf-8") as f:
+                        f.write("\n".join(lines))
+                n = int(meta["seen"])
+                msg = f"{args.id} seen {n} times."
+                if n >= 2 and meta.get("check", "none") == "none":
+                    msg += " RULE: turn this into a script check now (kit-mistake check)."
+                print(msg)
+                return 0
+            target = args.check if os.path.isabs(args.check) else K.path(args.check)
+            if not os.path.isfile(target) or os.path.getsize(target) == 0:
+                K.die(f"check must be an existing, non-empty file (a script or test): {args.check}. Write the check first.")
+            meta["check"] = K.one_line(args.check)
+            K.replace_header(fp, args.id, K.header(args.id, meta))
+        print(f"{args.id} now has a script check: {args.check}")
+        return 0
+
+    entries = K.parse_entries(fp)
+    if not entries:
+        print("no mistakes logged")
+        return 0
+    bad = open_repeats(entries)
+    for e in entries:
+        m = e["meta"]
+        flag = "  OPEN: needs a script check" if e in bad else ""
+        print(f"{e['id']} seen {m.get('seen')} check {m.get('check')}{flag}")
+        print("   " + e["fields"].get("what", ""))
+    if args.strict and bad:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

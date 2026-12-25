@@ -1,0 +1,16 @@
+{
+  "_comment": "Thresholds for kit-scorecard --gate. Example values only: agree them with the human BEFORE a trial and do not change them during it. Delete a line to skip that check. A misspelt key is an error, not a skip. A check with no data fails.",
+  "min_jobs_done": 5,
+  "min_proof_share": 1.0,
+  "min_job_check_share": 0.5,
+  "min_deadline_hit_share": 0.8,
+  "max_redates": 2,
+  "max_overdue_open": 0,
+  "max_median_wait_h": 2,
+  "max_ready_unclaimed_h": 4,
+  "max_idle_owners_with_work": 0,
+  "max_inbox_oldest_h": 24,
+  "max_open_mistake_repeats": 0,
+  "max_clock_override_records": 0,
+  "budget_ok": true
+}

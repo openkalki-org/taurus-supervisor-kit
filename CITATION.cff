@@ -1,0 +1,41 @@
+cff-version: 1.2.0
+message: "If you use this kit, please cite it as below."
+title: "Taurus Supervisor Kit"
+version: 0.2.0
+date-released: "2026-12-25"
+doi: "10.5281/zenodo.25629673"
+repository-code: "https://github.com/openkalki-org/taurus-supervisor-kit"
+url: "https://doi.org/10.5281/zenodo.25629673"
+abstract: >-
+  An open starter kit for running a supervisor agent over a team of worker
+  agents on the Taurus multi-agent platform: one home per record, short
+  fresh runs, one writer at a time, a dependency job queue with proof-gated
+  completion, measured estimates, a single human inbox with defaults, a hard
+  prompt size budget, and a scorecard computed from records. Version 0.2.0
+  is untested in production.
+authors:
+  - family-names: Dey
+    given-names: Robin
+    affiliation: OpenKalki
+    email: openkalki@proton.me
+    orcid: "https://orcid.org/0009-0008-5169-2461"
+license:
+  - Apache-2.0
+  - CC-BY-4.0
+keywords:
+  - multi-agent systems
+  - LLM agents
+  - agent supervision
+  - Taurus
+  - reliability
+type: software
+preferred-citation:
+  type: software
+  title: "Taurus Supervisor Kit"
+  version: 0.2.0
+  doi: "10.5281/zenodo.25629673"
+  authors:
+    - family-names: Dey
+      given-names: Robin
+      affiliation: OpenKalki
+  year: 2026

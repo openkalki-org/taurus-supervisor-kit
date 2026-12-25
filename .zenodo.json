@@ -1,0 +1,37 @@
+{
+  "title": "Taurus Supervisor Kit",
+  "version": "0.2.0",
+  "upload_type": "software",
+  "description": "<p>An open starter kit for running a supervisor agent over a team of worker agents on the Taurus multi-agent platform. It implements eleven design principles suggested by one anonymised case study: one home per record, short fresh runs, one writer at a time, a dependency job queue with proof-gated completion, measured estimates with counted re-dates, a single human inbox with default answers, a hard prompt size budget, mistake repeats turned into script checks, advice under change control, least access, and a scorecard computed from records. Plain files, Python 3 standard library and bash.</p><p>Version 0.2.0 is untested in production. It passes its own end-to-end tests and a scripted demo; no other results are claimed. It is not a security boundary between agents of one tree. Drafted and revised with AI agents on Taurus and reviewed by the author. The author advises the company that operates the Taurus platform.</p>",
+  "creators": [
+    {
+      "name": "Dey, Robin",
+      "affiliation": "OpenKalki",
+      "orcid": "0009-0008-5169-2461"
+    }
+  ],
+  "license": "Apache-2.0",
+  "access_right": "open",
+  "keywords": [
+    "multi-agent systems",
+    "LLM agents",
+    "agent supervision",
+    "Taurus",
+    "reliability"
+  ],
+  "notes": "Code under Apache-2.0; documentation and templates under CC-BY-4.0. No DOI yet. Publication date to be set on release.",
+  "publication_date": "2026-12-25",
+  "related_identifiers": [
+    {
+      "relation": "isSupplementedBy",
+      "identifier": "10.5281/zenodo.25629675",
+      "scheme": "doi",
+      "resource_type": "publication-workingpaper"
+    },
+    {
+      "relation": "isSupplementTo",
+      "identifier": "https://github.com/openkalki-org/taurus-supervisor-kit",
+      "scheme": "url"
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# kit-init: set up a team folder (KIT_HOME) from this kit.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+kit-init: create a team folder for the Taurus Supervisor Kit.
+
+Usage: kit-init <team-dir> [--memory PATH] [--force] [--reset-config]
+
+  <team-dir>      where the team's records live, e.g. /shared/myteam
+                  (must be in /shared so the supervisor AND workers see it)
+  --memory PATH   the supervisor's auto-loaded memory file, counted by
+                  kit-budget (default /workspace/MEMORY.md)
+  --force         update the tools in an existing folder. Config files that
+                  already exist are kept (your thresholds may be mid-trial);
+                  records in state/ are never overwritten
+  --reset-config  with --force: also overwrite config/ with the defaults
+
+Creates:
+  <team-dir>/bin/        the kit tools
+  <team-dir>/config/     kit.json, go-no-go.json, secrets-allow.txt
+  <team-dir>/state/      DECISIONS.md, HUMAN-INBOX.md, MISTAKES.md,
+                         projects/_TEMPLATE.md, SUPERVISOR-PROMPT.md,
+                         WORKER-PROMPT.md, MEMORY-TEMPLATE.md, locks/
+  <team-dir>/logs/       for run logs (scanned by kit-secrets-scan)
+
+Then: export KIT_HOME=<team-dir>; fill in state/SUPERVISOR-PROMPT.md;
+run <team-dir>/bin/kit-budget. See docs/SETUP.md.
+EOF
+}
+
+[[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]] && { usage; exit 0; }
+DEST="$1"; shift
+MEM="/workspace/MEMORY.md"; FORCE=0; RESET=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --memory) MEM="$2"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    --reset-config) RESET=1; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -e "$DEST/bin/kit-brief" && $FORCE -eq 0 ]]; then
+  echo "ERROR: $DEST already has the kit. Use --force to update the tools (config and state are kept)." >&2
+  exit 1
+fi
+mkdir -p "$DEST"/{bin,config,state/projects,state/locks,logs}
+cp "$SRC"/bin/kit-* "$SRC"/bin/kitlib.py "$DEST/bin/"
+chmod +x "$DEST"/bin/kit-*
+copy_once() { [[ -e "$2" ]] || cp "$1" "$2"; }
+if [[ $RESET -eq 1 ]]; then rm -f "$DEST/config/kit.json" "$DEST/config/go-no-go.json" "$DEST/config/secrets-allow.txt"; fi
+copy_once "$SRC/config/go-no-go.json" "$DEST/config/go-no-go.json"
+copy_once "$SRC/config/secrets-allow.txt" "$DEST/config/secrets-allow.txt"
+if [[ ! -e "$DEST/config/kit.json" ]]; then
+python3 - "$SRC/config/kit.json" "$DEST/config/kit.json" "$MEM" <<'PY'
+import json, sys
+src, dst, mem = sys.argv[1:4]
+with open(src) as f:
+    cfg = json.load(f)
+cfg["budget"]["autoload_files"] = [mem]
+with open(dst, "w") as f:
+    json.dump(cfg, f, indent=2)
+PY
+fi
+for f in DECISIONS.md HUMAN-INBOX.md MISTAKES.md; do copy_once "$SRC/state/$f" "$DEST/state/$f"; done
+copy_once "$SRC/state/projects/_TEMPLATE.md" "$DEST/state/projects/_TEMPLATE.md"
+copy_once "$SRC/templates/SUPERVISOR-PROMPT.md" "$DEST/state/SUPERVISOR-PROMPT.md"
+copy_once "$SRC/templates/WORKER-PROMPT.md" "$DEST/state/WORKER-PROMPT.md"
+copy_once "$SRC/templates/MEMORY-TEMPLATE.md" "$DEST/state/MEMORY-TEMPLATE.md"
+touch "$DEST/state/jobs.jsonl" "$DEST/state/events.jsonl"
+echo "kit ready in $DEST"
+echo "next: export KIT_HOME=$DEST && $DEST/bin/kit-brief"

@@ -1,0 +1,44 @@
+{
+  "_comment": "Settings for the kit tools. kit-init writes a copy into each team folder. Paths are relative to KIT_HOME unless absolute.",
+  "budget": {
+    "prompt_file": "state/SUPERVISOR-PROMPT.md",
+    "prompt_max_chars": 4000,
+    "autoload_files": [
+      "/workspace/MEMORY.md"
+    ],
+    "autoload_max_chars": 4000,
+    "total_max_chars": 8000,
+    "card_max_chars": 800,
+    "brief_max_chars": 6000
+  },
+  "jobs": {
+    "claim_max_age_hours": 4,
+    "proof_url_timeout_s": 10,
+    "proof_cmd_timeout_s": 120,
+    "allow_cmd_proofs": false,
+    "file_proof_must_be_new": true
+  },
+  "inbox": {
+    "default_wait_hours": 24,
+    "min_default_wait_hours": 4
+  },
+  "eta": {
+    "min_samples": 3
+  },
+  "owners": [],
+  "secrets_scan": {
+    "paths": [
+      "state",
+      "logs"
+    ],
+    "allow_file": "config/secrets-allow.txt"
+  },
+  "wake_command": "",
+  "scorecard": {
+    "human_finders": [
+      "human",
+      "founder",
+      "owner"
+    ]
+  }
+}

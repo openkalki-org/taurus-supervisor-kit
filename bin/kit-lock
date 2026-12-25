@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""kit-lock: one-writer lock with acquire / release / status and a stale timeout.
+
+Use it so that only ONE run works on a conversation or role at a time.
+A lock older than its TTL is stale and the next acquire takes it over.
+
+The TTL is NOT a time limit on the run: a run that is still working after
+its TTL has lost the lock and may now overlap with the next run. So set the
+TTL well above a normal run, and `renew` it during a long run. The lock is
+advisory: it only works if every entry point calls it.
+
+`release` also checks state/pending.jsonl. If messages arrived after your
+last `kit-pending take`, it says so and exits 4: take the lock again and
+handle them, or they wait for the next scheduled run.
+
+Exit codes: 0 = ok, 1 = lock held by someone else (or not yours),
+            4 = released, but messages are waiting (see above).
+
+Examples:
+  kit-lock acquire chat --owner RUN_ID --ttl 1800 || exit 0   # someone else is on it
+  kit-lock renew chat --owner RUN_ID            # heartbeat during a long run
+  kit-lock release chat --owner RUN_ID
+  kit-lock status            # list all locks, flags stale ones
+  kit-lock status chat
+"""
+
+import argparse
+import glob
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+
+def clock():
+    return K.now().timestamp()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="kit-lock",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("acquire", help="take the lock or exit 1")
+    a.add_argument("name")
+    a.add_argument("--owner", required=True, help="who holds it (use the run id)")
+    a.add_argument("--ttl", type=float, default=1800, help="seconds until stale (default 1800)")
+    rn = sub.add_parser("renew", help="restart the TTL clock of a lock you hold")
+    rn.add_argument("name")
+    rn.add_argument("--owner", required=True)
+    rn.add_argument("--ttl", type=float, help="new TTL in seconds (default: keep)")
+    r = sub.add_parser("release", help="drop the lock (only the owner can)")
+    r.add_argument("name")
+    r.add_argument("--owner", required=True)
+    r.add_argument("--force", action="store_true", help="release even if not the owner")
+    s = sub.add_parser("status", help="show locks")
+    s.add_argument("name", nargs="?")
+    args = ap.parse_args()
+    if getattr(args, "name", None) and K.safe_name(args.name).startswith("_store_"):
+        K.die("lock names starting with _store_ are reserved for the kit's own write locks", 2)
+
+    if args.cmd == "acquire":
+        lk = K.FileLock(args.name, owner=args.owner, ttl=args.ttl, clock=clock)
+        ok, info = lk.try_acquire()
+        if ok:
+            print(f"ACQUIRED {lk.name} owner={args.owner} ttl={int(args.ttl)}s")
+            return 0
+        age = clock() - float(info.get("acquired_epoch", 0))
+        print(f"HELD {lk.name} by {info.get('owner')} for {int(age)}s (ttl {int(float(info.get('ttl', 0)))}s)")
+        return 1
+    if args.cmd == "renew":
+        lk = K.FileLock(args.name, owner=args.owner, clock=clock)
+        if lk.renew(args.ttl):
+            print(f"RENEWED {lk.name} owner={args.owner}")
+            return 0
+        info = lk.info()
+        print(f"NOT YOURS {lk.name}: held by {info.get('owner') if info else 'nobody'}. You lost the lock; stop writing.")
+        return 1
+    if args.cmd == "release":
+        lk = K.FileLock(args.name, owner=args.owner, clock=clock)
+        info = lk.info()
+        if info is None:
+            print(f"NOT HELD {lk.name}")
+            return 0
+        if args.force:
+            K._remove(lk.path)
+            K.log_event("lock_forced_release", name=lk.name, by=args.owner, holder=info.get("owner"))
+            print(f"FORCE-RELEASED {lk.name} (was {info.get('owner')})")
+            return 0
+        if lk.release():
+            print(f"RELEASED {lk.name}")
+            waiting = len(K.read_jsonl(K.state("pending.jsonl")))
+            if waiting:
+                print(f"PENDING: {waiting} message(s) arrived meanwhile. Acquire again and handle them.")
+                return 4
+            return 0
+        print(f"NOT OWNER {lk.name}: held by {info.get('owner')}")
+        return 1
+    # status
+    pattern = K.state("locks", (K.safe_name(args.name) if args.name else "*") + ".lock")
+    files = sorted(f for f in glob.glob(pattern) if not os.path.basename(f).startswith("_store_"))
+    if not files:
+        print("no locks held")
+        return 0
+    for f in files:
+        name = os.path.basename(f)[:-5]
+        info = K.FileLock(name, clock=clock).info() or {}
+        age = clock() - float(info.get("acquired_epoch", 0))
+        stale = age > float(info.get("ttl", 0))
+        print(f"{name}: owner={info.get('owner')} age={int(age)}s ttl={int(float(info.get('ttl', 0)))}s{' STALE' if stale else ''}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

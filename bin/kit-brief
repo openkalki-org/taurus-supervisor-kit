@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""kit-brief: the start-of-run brief. Run it FIRST in every supervisor run.
+
+It reads the records (never the chat) and prints, in this order:
+  1. current decisions (newest per topic; newest first)
+  2. open items in the human inbox (age, default time, irreversible flag)
+  3. jobs: counts, blocked jobs and what blocks them, overdue, stale claims,
+     ready jobs nobody has picked up
+  4. project cards with problems or a deadline in the next 72 h
+  5. mistakes seen 2+ times (OPEN = still no script check)
+  6. locks held (and whether stale), pending messages, and the size budget
+
+The output is capped at budget.brief_max_chars (default 6,000). If it is cut,
+the last line says so and where to look.
+
+Examples:
+  kit-brief
+  kit-brief --no-truncate     # used by kit-budget to measure the real size
+"""
+
+import argparse
+import datetime as dt
+import glob
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+
+def short(s, n=160):
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def section_decisions(out):
+    entries = K.parse_entries(K.state("DECISIONS.md"))
+    latest = {}
+    for e in entries:
+        latest[e["meta"].get("topic", "general")] = e
+    cur = sorted(latest.values(), key=lambda e: e["meta"].get("at", ""), reverse=True)
+    out.append(f"## Decisions in force ({len(cur)} topics, {len(entries)} entries)")
+    for e in cur[:12]:
+        txt = K.entry_text(e).replace("Decision: ", "", 1)
+        txt = txt.split(" Replaces: ")[0]
+        out.append(f"- {e['id']} [{e['meta'].get('topic')}] {e['meta'].get('at')} {e['meta'].get('by')}: {short(txt)}")
+    if len(cur) > 12:
+        out.append(f"- … {len(cur) - 12} older topics: kit-decide list")
+
+
+def section_inbox(out):
+    items = [e for e in K.parse_entries(K.state("HUMAN-INBOX.md")) if e["meta"].get("status") == "open"]
+    out.append(f"## Human inbox: {len(items)} open")
+    now = K.now()
+    for e in sorted(items, key=lambda e: e["meta"].get("asked", "")):
+        m = e["meta"]
+        age = K.hours_between(m["asked"], K.now_s())
+        if m.get("irreversible") == "yes":
+            when = "NO default (irreversible)"
+        else:
+            due = K.parse_ts(m["default-by"])
+            when = f"default {'DUE NOW: run kit-ask expire' if due <= now else 'at ' + m['default-by']}"
+        out.append(f"- {e['id']} [{m.get('topic')}] age {K.fmt_h(age)}, {when}: {short(e['fields'].get('question', ''), 120)}")
+
+
+def section_jobs(out, cfg):
+    jobs = K.load_jobs()
+    counts = {}
+    for j in jobs.values():
+        counts[j["status"]] = counts.get(j["status"], 0) + 1
+    out.append("## Jobs: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"))
+    now = K.now()
+    overdue = [j for j in jobs.values() if j["deadline"] and j["status"] not in ("done", "cancelled")
+               and K.parse_ts(j["deadline"]) < now]
+    stale = [j for j in jobs.values() if j["status"] == "claimed"
+             and K.hours_between(j["claimed_at"], K.now_s()) > cfg["jobs"]["claim_max_age_hours"]]
+    waiting = [j for j in jobs.values() if j["status"] == "ready" and j["ready_at"]
+               and K.hours_between(j["ready_at"], K.now_s()) > 1]
+    blocked = [j for j in jobs.values() if j["status"] == "blocked"]
+    for j in overdue[:8]:
+        out.append(f"- OVERDUE {j['id']} {j['owner']}: {short(j['title'], 80)} (due {j['deadline']})")
+    for j in stale[:8]:
+        out.append(f"- STALE CLAIM {j['id']} {j['owner']} since {j['claimed_at']} (run {j['claimed_by']})")
+    for j in sorted(waiting, key=lambda j: j["ready_at"])[:8]:
+        out.append(f"- READY, NOT PICKED UP {K.fmt_h(K.hours_between(j['ready_at'], K.now_s()))}: "
+                   f"{j['id']} {j['owner']}: {short(j['title'], 80)}")
+    for j in blocked[:10]:
+        out.append(f"- blocked {j['id']} {j['owner']}: {short(j['title'], 60)} <- {', '.join(K.blocked_by(j, jobs))}")
+    if len(blocked) > 10:
+        out.append(f"- … {len(blocked) - 10} more blocked: kit-job list --status blocked")
+
+
+def section_cards(out, cfg):
+    cards = K.list_cards()
+    soon = K.now() + dt.timedelta(hours=72)
+    lines = []
+    for c in cards:
+        probs = K.card_problems(c, cfg["budget"]["card_max_chars"])
+        nd = c["fields"].get("next deadline", "")
+        due_soon = False
+        try:
+            due_soon = K.parse_ts(nd.split()[0]) <= soon
+        except (ValueError, IndexError):
+            pass
+        if probs or due_soon:
+            tag = "PROBLEM: " + "; ".join(probs) if probs else "due ≤72 h"
+            lines.append(f"- {c['slug']}: {tag}. Next: {short(nd, 80)}. Blocked by: {short(c['fields'].get('blocked by', '?'), 60)}")
+    out.append(f"## Project cards: {len(cards)} ({len(lines)} need attention)")
+    out.extend(lines)
+
+
+def section_mistakes(out):
+    entries = K.parse_entries(K.state("MISTAKES.md"))
+    rep = [e for e in entries if K.seen_count(e["meta"]) >= 2]
+    open_ = [e for e in rep if e["meta"].get("check", "none") == "none"]
+    out.append(f"## Mistakes: {len(entries)} logged, {len(rep)} repeated, {len(open_)} OPEN (repeat with no script check)")
+    for e in rep:
+        flag = "OPEN, write a check" if e in open_ else f"check {e['meta'].get('check')}"
+        out.append(f"- {e['id']} seen {e['meta'].get('seen')} ({flag}): {short(e['fields'].get('what', ''), 100)}")
+
+
+def section_locks_budget(out, cfg):
+    locks = []
+    for f in sorted(glob.glob(K.state("locks", "*.lock"))):
+        name = os.path.basename(f)[:-5]
+        if name.startswith("_store_"):
+            continue
+        lk = K.FileLock(name, clock=lambda: K.now().timestamp())
+        info = lk.info()
+        locks.append(f"{name} ({info.get('owner')}{', STALE' if info and lk.is_stale(info) else ''})" if info else name)
+    out.append("## Locks held: " + (", ".join(locks) if locks else "none"))
+    pend = K.read_jsonl(K.state("pending.jsonl"))
+    out.append(f"## Pending messages: {len(pend)}" + (" (run kit-pending take)" if pend else ""))
+    b = cfg["budget"]
+
+    def sz(p):
+        full = p if os.path.isabs(p) else K.path(p)
+        try:
+            with open(full, encoding="utf-8") as f:
+                return len(f.read())
+        except FileNotFoundError:
+            return 0
+    total = sz(b["prompt_file"]) + sum(sz(f) for f in b["autoload_files"])
+    flag = "OVER BUDGET: run kit-budget" if total > b["total_max_chars"] else "ok"
+    out.append(f"## Size: prompt + auto-loaded = {total:,} / {b['total_max_chars']:,} chars ({flag})")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-brief", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--no-truncate", action="store_true")
+    args = ap.parse_args()
+    cfg = K.load_config()
+    out = [f"# Brief {K.now_s()} (from records in {K.kit_home()})"]
+    section_decisions(out)
+    section_inbox(out)
+    section_jobs(out, cfg)
+    section_cards(out, cfg)
+    section_mistakes(out)
+    section_locks_budget(out, cfg)
+    text = "\n".join(out) + "\n"
+    cap = int(cfg["budget"]["brief_max_chars"])
+    if not args.no_truncate and len(text) > cap:
+        note = "\n[brief cut at the size cap; see kit-job list, kit-ask list, kit-decide list]\n"
+        text = text[: cap - len(note)].rsplit("\n", 1)[0] + note
+    sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

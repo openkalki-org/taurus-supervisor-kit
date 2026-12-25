@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""kit-ask: the ONE to-do list for the human (state/HUMAN-INBOX.md).
+
+Every channel (chat, app, email digest) writes questions here; nothing is
+asked anywhere else. A question is refused unless it has options, a
+recommendation, the impact, how to undo it, and a default with a deadline.
+"Silent = default by <time>": if the human says nothing, the default applies
+at that time (run `kit-ask expire`). Irreversible questions get NO silent
+default; they wait for a real answer.
+
+Before adding, kit-ask runs the same check as kit-check-asked and refuses a
+question that is already answered or already open (override: --force).
+
+Two more guards from the case behind the kit:
+  * a default must give the human at least inbox.min_default_wait_hours
+    (default 4 h). No "no answer means yes by this afternoon".
+  * if the question mentions keys, money, identity, deleting, switching
+    off, publishing and similar (inbox.risk_words), you must say which it is:
+    --irreversible, or --reversible if you are sure it can be undone.
+
+Examples:
+  kit-ask add --topic hosting --question "Which server for the demo?" \
+     --options "A) small server  B) big server" --recommend A \
+     --impact "A is cheaper, enough for 50 users" --undo "switch later, 1 h" \
+     --default A --wait-hours 24
+  kit-ask add --topic keys --question "Rotate the payment key now?" --irreversible \
+     --options "A) yes  B) wait" --recommend A --impact "..." --undo "cannot undo"
+  kit-ask list                      # open items, oldest first, with age
+  kit-ask answer Q-0003 --answer "B" --by founder --source "chat 10:12"
+  kit-ask expire                    # apply defaults whose time has passed
+"""
+
+import argparse
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+FILE = "HUMAN-INBOX.md"
+
+
+def write_decision(topic, by, source, text):
+    fp = K.state("DECISIONS.md")
+    with K.write_lock("decisions"):
+        entries = K.parse_entries(fp)
+        eid = K.next_id("D", entries)
+        prev = None
+        for e in entries:
+            if e["meta"].get("topic") == topic:
+                prev = e
+        meta = {"at": K.now_s(), "by": by, "source": source, "topic": topic}
+        if K.clock_overridden():
+            meta["clock"] = "test"
+        lines = [K.header(eid, meta), "Decision: " + text]
+        if prev:
+            lines.append(f"Replaces: {prev['id']}")
+        K.append_block(fp, "\n".join(lines))
+    return eid
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-ask", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add", help="add a question (gated)")
+    a.add_argument("--topic", required=True)
+    a.add_argument("--question", required=True)
+    a.add_argument("--options", required=True)
+    a.add_argument("--recommend", required=True)
+    a.add_argument("--impact", required=True)
+    a.add_argument("--undo", required=True)
+    a.add_argument("--default", help="what happens if the human is silent (required unless --irreversible)")
+    a.add_argument("--wait-hours", type=float, help="hours until the default applies")
+    a.add_argument("--default-by", help="ISO time when the default applies")
+    a.add_argument("--irreversible", action="store_true", help="no silent default allowed")
+    a.add_argument("--reversible", action="store_true",
+                   help="confirm a question with risk words can be undone (allows a default)")
+    a.add_argument("--asked-by", default="supervisor")
+    a.add_argument("--force", action="store_true", help="skip the re-ask check")
+    an = sub.add_parser("answer", help="record the human's answer (also writes a decision)")
+    an.add_argument("id")
+    an.add_argument("--answer", required=True)
+    an.add_argument("--by", required=True)
+    an.add_argument("--source", required=True)
+    sub.add_parser("expire", help="apply defaults that are due")
+    ls = sub.add_parser("list", help="open items")
+    ls.add_argument("--all", action="store_true")
+    args = ap.parse_args()
+    cfg = K.load_config()
+    fp = K.state(FILE)
+
+    if args.cmd == "add":
+        topic = K.topic_key(args.topic)
+        if args.wait_hours is not None and not math.isfinite(args.wait_hours):
+            K.die("--wait-hours must be a number of hours")
+        if args.irreversible and args.default:
+            K.die("irreversible questions cannot have a silent default. Remove --default.")
+        if not args.irreversible and not args.default:
+            K.die("reversible questions need --default (what happens if the human is silent).")
+        if args.irreversible and args.reversible:
+            K.die("choose one: --irreversible or --reversible.")
+        risky = K.risk_words_in(" ".join([args.question, args.options, args.default or ""]),
+                                cfg["inbox"].get("risk_words", K.RISK_WORDS))
+        if risky and not (args.irreversible or args.reversible):
+            K.die(f"this question mentions {', '.join(risky)}. Say which it is: --irreversible (no silent "
+                  "default) or --reversible (you are sure it can be undone).")
+        if not args.force:
+            hits = [h for h in K.search_record(args.question, topic, 0.6)
+                    if h["current"] and (h["kind"] == "decision" or h["meta"].get("status") == "open")]
+            if hits:
+                K.log_event("re_ask_blocked", question=args.question[:200], hits=[h["id"] for h in hits[:5]])
+                print("REFUSED: already answered or already open:")
+                for h in hits[:5]:
+                    print(f"  {h['id']} ({h['kind']}): {h['text'][:200]}")
+                    if h["unmatched"]:
+                        print("     NOT in this entry: " + ", ".join(h["unmatched"]))
+                print("Use that answer. If it truly is a different question, re-run with --force.")
+                return 1
+        import datetime as dt
+        if args.default_by:
+            try:
+                due_dt = K.parse_ts(args.default_by)
+            except ValueError:
+                K.die(f"not an ISO time: {args.default_by!r}")
+        else:
+            wait = args.wait_hours if args.wait_hours is not None else cfg["inbox"]["default_wait_hours"]
+            due_dt = K.now() + dt.timedelta(hours=float(wait))
+        min_wait = float(cfg["inbox"].get("min_default_wait_hours", 0))
+        if not args.irreversible and due_dt < K.now() + dt.timedelta(hours=min_wait):
+            K.die(f"the default would apply in under {min_wait:g} h. Give the human time to answer "
+                  "(inbox.min_default_wait_hours), or ask without a silent default.")
+        due = K.fmt_ts(due_dt)
+        with K.write_lock("inbox"):
+            entries = K.parse_entries(fp)
+            qid = K.next_id("Q", entries)
+            meta = {
+                "status": "open",
+                "asked": K.now_s(),
+                "default-by": "none" if args.irreversible else due,
+                "topic": topic,
+                "irreversible": "yes" if args.irreversible else "no",
+                "by": K.one_line(args.asked_by),
+            }
+            if args.reversible:
+                meta["class"] = "reversible (asserted by asker)"
+            if K.clock_overridden():
+                meta["clock"] = "test"
+            silent = ("No silent default: this cannot be undone, it waits for an answer."
+                      if args.irreversible else f"If no answer by {due}, the default applies.")
+            body = [
+                K.header(qid, meta),
+                "Question: " + K.one_line(args.question),
+                "Options: " + K.one_line(args.options),
+                "Recommendation: " + K.one_line(args.recommend),
+                "Default: " + (K.one_line(args.default) if args.default else "none"),
+                "Impact: " + K.one_line(args.impact),
+                "Undo: " + K.one_line(args.undo),
+                "Silent rule: " + silent,
+            ]
+            K.append_block(fp, "\n".join(body))
+        print(f"{qid} added. {silent}")
+        return 0
+
+    if args.cmd == "answer":
+        with K.write_lock("inbox"):
+            entries = {e["id"]: e for e in K.parse_entries(fp)}
+            e = entries.get(args.id)
+            if not e:
+                K.die(f"{args.id} not found")
+            if e["meta"].get("status") != "open":
+                K.die(f"{args.id} is already {e['meta'].get('status')}")
+            did = write_decision(e["meta"].get("topic", "general"), K.one_line(args.by),
+                                 f"inbox {args.id} via {K.one_line(args.source)}",
+                                 f"{e['fields'].get('question', '')} -> {K.one_line(args.answer)}")
+            meta = dict(e["meta"])
+            meta["status"] = "answered"
+            meta["closed"] = K.now_s()
+            meta["decision"] = did
+            K.replace_header(fp, args.id, K.header(args.id, meta))
+        print(f"{args.id} answered -> {did}")
+        return 0
+
+    if args.cmd == "expire":
+        applied, overdue = [], []
+        with K.write_lock("inbox"):
+            for e in K.parse_entries(fp):
+                m = e["meta"]
+                if m.get("status") != "open" or "asked" not in m:
+                    continue
+                if m.get("irreversible") == "yes":
+                    if K.hours_between(m["asked"], K.now_s()) > cfg["inbox"]["default_wait_hours"]:
+                        overdue.append(e["id"])
+                    continue
+                try:
+                    due = K.parse_ts(m.get("default-by", ""))
+                except ValueError:
+                    overdue.append(e["id"] + " (bad default-by)")
+                    continue
+                if due <= K.now():
+                    did = write_decision(m.get("topic", "general"), "default (human silent)",
+                                         f"inbox {e['id']} default due {m['default-by']}",
+                                         f"{e['fields'].get('question', '')} -> {e['fields'].get('default', '')}")
+                    meta = dict(m)
+                    meta["status"] = "defaulted"
+                    meta["closed"] = K.now_s()
+                    meta["decision"] = did
+                    K.replace_header(fp, e["id"], K.header(e["id"], meta))
+                    applied.append(f"{e['id']}->{did}")
+        print("defaults applied: " + (", ".join(applied) if applied else "none"))
+        if overdue:
+            print("IRREVERSIBLE, still waiting (chase the human): " + ", ".join(overdue))
+        return 0
+
+    # list
+    items = K.parse_entries(fp)
+    if not args.all:
+        items = [e for e in items if e["meta"].get("status") == "open"]
+    if not items:
+        print("inbox empty")
+        return 0
+    for e in items:
+        m = e["meta"]
+        age = K.hours_between(m["asked"], K.now_s())
+        print(f"{e['id']} [{m.get('topic')}] {m.get('status')} age {K.fmt_h(age)} default-by {m.get('default-by')}")
+        print("   " + e["fields"].get("question", ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+# Lint settings for the kit's Python tools (run: tests/lint.sh)
+line-length = 140
+target-version = "py38"
+
+[lint]
+select = ["E", "F", "W", "B"]

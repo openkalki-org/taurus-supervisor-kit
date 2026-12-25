@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""kit-check-asked: before asking the human anything, check the record.
+
+Searches state/DECISIONS.md and state/HUMAN-INBOX.md for an existing answer
+or an identical open question. Run it BEFORE every question to the human.
+
+Exit codes:
+  0 = possible match: a decision or open question shares most words with
+      yours. READ IT. If it answers your question, use it and do not ask.
+      Words of your question that the entry lacks are listed: if they are
+      the point of the question (e.g. "production" vs "staging"), it is a
+      different question.
+  1 = nothing found. You may ask (use kit-ask add, which runs this check too).
+
+Matching is by shared words (case-insensitive, short words ignored) and by
+--topic. It is a simple guard, not a search engine: if in doubt, read the
+listed entries yourself.
+
+Examples:
+  kit-check-asked "Should we use the small server for hosting?"
+  kit-check-asked --topic hosting "which server"
+  kit-check-asked --threshold 0.3 "budget for ads"
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-check-asked", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("question", help="the question you are about to ask")
+    ap.add_argument("--topic", help="topic key; an exact topic match always counts")
+    ap.add_argument("--threshold", type=float, default=0.6,
+                    help="share of question words that must match (default 0.6)")
+    ap.add_argument("--quiet", action="store_true", help="no output, exit code only")
+    args = ap.parse_args()
+
+    hits = K.search_record(args.question, args.topic, args.threshold)  # topic normalised inside
+    if not hits:
+        if not args.quiet:
+            print("NOT FOUND: no decision or open question matches. You may ask.")
+        return 1
+    K.log_event("re_ask_blocked", question=args.question[:200], hits=[h["id"] for h in hits[:5]])
+    if not args.quiet:
+        print("FOUND possible match. Read it; if it answers your question, do not ask again:")
+        for h in hits[:8]:
+            m = h["meta"]
+            if h["kind"] == "decision":
+                tag = "CURRENT" if h["current"] else "REPLACED by a newer decision"
+                print(f"  {h['id']} decision [{m.get('topic')}] {m.get('at')} by {m.get('by')} ({tag}, match {h['score']})")
+            else:
+                print(f"  {h['id']} inbox [{m.get('topic')}] status {m.get('status')} (match {h['score']})")
+            print("     " + h["text"][:300])
+            if h["unmatched"]:
+                print("     NOT in this entry: " + ", ".join(h["unmatched"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

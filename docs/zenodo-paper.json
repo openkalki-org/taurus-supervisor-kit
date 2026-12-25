@@ -1,0 +1,37 @@
+{
+  "version": "0.2.0",
+  "creators": [
+    {
+      "name": "Dey, Robin",
+      "affiliation": "OpenKalki",
+      "orcid": "0009-0008-5169-2461"
+    }
+  ],
+  "license": "cc-by-4.0",
+  "access_right": "open",
+  "keywords": [
+    "multi-agent systems",
+    "LLM agents",
+    "agent supervision",
+    "Taurus",
+    "reliability"
+  ],
+  "upload_type": "publication",
+  "publication_type": "workingpaper",
+  "title": "Keeping a supervisor agent on track: a failure taxonomy and a small kit of mechanisms for agent teams on Taurus",
+  "description": "<p>Technical note accompanying the Taurus Supervisor Kit v0.2.0. One anonymised case study, a taxonomy of thirteen root causes, eleven design principles and an open kit that implements them. Version 0.2.0 is untested in production; no results beyond the kit's own tests are claimed. Drafted with AI agents on Taurus and reviewed by the author. The author advises the company that operates the Taurus platform.</p>",
+  "related_identifiers": [
+    {
+      "relation": "isSupplementTo",
+      "identifier": "10.5281/zenodo.25629673",
+      "scheme": "doi",
+      "resource_type": "software"
+    },
+    {
+      "relation": "isSupplementTo",
+      "identifier": "https://github.com/openkalki-org/taurus-supervisor-kit",
+      "scheme": "url"
+    }
+  ],
+  "publication_date": "2026-12-25"
+}

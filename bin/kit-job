@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""kit-job: a job queue with dependencies, stored as JSONL in state/jobs.jsonl.
+
+The file is an append-only event log (add / claim / release / done / cancel).
+Current state is rebuilt by replaying it, so history and durations are kept.
+
+Statuses: blocked (waiting on deps) -> ready -> claimed -> done | cancelled.
+
+Rules the tool enforces:
+  * add needs a --done-test (how anyone can check it is done). No test, no job.
+    Add --check too when you can: a proof the job's author sets in advance
+    (file, URL or cmd:). Then `done` runs that check, not one the worker picks.
+  * done needs the --run-id that claimed the job (a new run of the same owner
+    takes over its own open claim with `poll --claim` or `claim <id>`), and a proof (--proof, or
+    the job's own --check). Proof is checked, not trusted:
+      a file path   must exist, be non-empty, be changed after the claim,
+                    and not be the same content that proved another job
+                    (size + sha256 recorded). Directories are not accepted.
+      http(s)://..  must answer with HTTP status < 400 (status recorded)
+      cmd:<shell>   is run in KIT_HOME with your own rights; the exit code
+                    is recorded and must be 0. Do-nothing commands such as
+                    "cmd:true" are refused. Off by default; turn on with jobs.allow_cmd_proofs (runs with the worker's own rights).
+    A proof shows that something exists, not that it is good.
+  * redate needs --by and --reason; the first deadline is kept and re-dates
+    are counted (kit-scorecard measures hits against the FIRST deadline).
+  * cancel needs --by and --reason. Nothing is dropped silently.
+  * Dependency pass-through: when a job is done, every job that was waiting
+    only on it becomes "ready" for its owner at once. If config/kit.json has
+    "wake_command", it is run for each newly ready job (see docs/SETUP.md).
+
+Examples:
+  kit-job add --title "Draft the FAQ" --owner writer --type doc \
+      --done-test "docs/faq.md exists, 10+ questions" --deadline 2027-01-05T12:00:00Z
+  kit-job add --title "Review FAQ" --owner checker --deps J-0001 --done-test "review notes file"
+  kit-job poll --owner writer --run-id RUN123 --claim   # worker: get + claim next job
+  kit-job done J-0001 --run-id RUN123 --proof docs/faq.md
+  kit-job done J-0002 --run-id RUN124 --proof "cmd:test -s out/review.md"
+  kit-job add --title "Build site" --owner dev --done-test "site builds" --check "cmd:make -C site test"
+  kit-job redate J-0001 --deadline 2027-01-06T12:00:00Z --by supervisor --reason "input late (J-0003)"
+  kit-job list --status ready
+  kit-job cancel J-0004 --by founder --reason "out of scope (decision D-0007)"
+Exit codes: 0 ok, 1 refused (bad proof, not ready, ...), 3 poll found nothing.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+JOBS = "jobs.jsonl"
+
+
+def emit(ev):
+    if K.clock_overridden():
+        ev["clock_override"] = True  # KIT_NOW set: test/demo time, not wall time
+    K.append_jsonl(K.state(JOBS), ev)
+
+
+def is_stale_claim(j, cfg):
+    if j["status"] != "claimed" or not j["claimed_at"]:
+        return False
+    return K.hours_between(j["claimed_at"], K.now_s()) > cfg["jobs"]["claim_max_age_hours"]
+
+
+TRIVIAL_CMD = re.compile(r"^(true|:|/bin/true|/usr/bin/true|exit(\s+0)?|ls\b.*|pwd|date|id|whoami|"
+                         r"test\s+\S+|\[\s+\S+\s+\]|(echo|printf)\b[^|]*)$"
+                         r"|(\|\||;|&&)\s*(true|:|exit(\s+0)?)$")
+WRAPPERS = re.compile(r"^(?:\(\s*|env\s+|command\s+|exec\s+|(?:ba|da|z)?sh\s+-c\s+['\"]?)")
+
+
+def trivial_command(cmd):
+    """A speed bump, not a proof: catch the commonest do-nothing commands."""
+    c = re.sub(r"(^|\s)#.*$", "", cmd).strip()          # drop a trailing comment
+    for _ in range(4):                                   # unwrap (..), env, sh -c '..'
+        c2 = WRAPPERS.sub("", c).strip().rstrip(")").strip().strip("'\"").strip()
+        if c2 == c:
+            break
+        c = c2
+    c = c.rstrip(";").strip()
+    return not c or bool(TRIVIAL_CMD.search(c))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def check_proof(proof, cfg, job=None, jobs=None):
+    """Return (ok, record). `job` (the job being closed) enables the checks
+    that tie a file proof to this job: changed after the claim, not reused."""
+    rec = {"value": proof, "checked_at": K.now_s()}
+    if proof.startswith(("http://", "https://")):
+        rec["kind"] = "url"
+        try:
+            req = urllib.request.Request(proof, method="GET", headers={"User-Agent": "kit-job/0.2"})
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(req, timeout=cfg["jobs"]["proof_url_timeout_s"]) as r:
+                rec["http_status"] = r.status
+        except urllib.error.HTTPError as e:
+            rec["http_status"] = e.code
+        except Exception as e:  # network error, DNS, timeout
+            rec["error"] = str(e)[:200]
+            return False, rec
+        if 300 <= rec["http_status"] < 400:
+            rec["error"] = "redirect: give the final URL (redirects are not followed)"
+            return False, rec
+        return 200 <= rec["http_status"] < 300, rec
+    if proof.startswith("cmd:"):
+        rec["kind"] = "cmd"
+        cmd = proof[4:].strip()
+        if not cfg["jobs"].get("allow_cmd_proofs", False):
+            rec["error"] = "cmd: proofs are switched off (jobs.allow_cmd_proofs)"
+            return False, rec
+        if trivial_command(cmd):
+            rec["error"] = "command proves nothing (always succeeds); give a real check"
+            return False, rec
+        try:
+            p = subprocess.run(cmd, shell=True, cwd=K.kit_home(), capture_output=True, text=True,
+                               timeout=cfg["jobs"]["proof_cmd_timeout_s"])
+            rec["exit_code"] = p.returncode
+            rec["output_tail"] = (p.stdout + p.stderr)[-300:]
+        except subprocess.TimeoutExpired:
+            rec["exit_code"] = None
+            rec["error"] = "timeout"
+            return False, rec
+        return p.returncode == 0, rec
+    rec["kind"] = "file"
+    cands = [proof] if os.path.isabs(proof) else [K.path(proof), os.path.abspath(proof)]
+    for c in cands:
+        if os.path.isdir(c):
+            rec["error"] = "a directory is not a proof; name a file inside it"
+            return False, rec
+        if os.path.isfile(c) and os.path.getsize(c) > 0:
+            real = os.path.realpath(c)
+            for d in ("state", "config", "bin", "logs"):
+                kd = os.path.realpath(K.path(d))
+                if real == kd or real.startswith(kd + os.sep):
+                    rec.update(path=real, error=f"files under KIT_HOME/{d}/ are the kit's own records, not job output")
+                    return False, rec
+            h = hashlib.sha256()
+            with open(c, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            digest = "sha256:" + h.hexdigest()
+            rec.update(path=real, bytes=os.path.getsize(c), sha256=digest,
+                       mtime=K.fmt_ts(K._dt.datetime.fromtimestamp(os.path.getmtime(c), K._dt.timezone.utc)))
+            if job is not None and job.get("claimed_at") and cfg["jobs"].get("file_proof_must_be_new", True):
+                if os.path.getmtime(c) < K.parse_ts(job["claimed_at"]).timestamp():
+                    rec["error"] = f"file was last changed {rec['mtime']}, before the claim at {job['claimed_at']}"
+                    return False, rec
+            for other in (jobs or {}).values():
+                if other["id"] != (job or {}).get("id") and other["status"] == "done" \
+                        and digest in proof_hashes(other.get("proof")):
+                    rec["error"] = f"same content already proved {other['id']}; a proof must be this job's own output"
+                    return False, rec
+            return True, rec
+    rec["error"] = "file missing or empty"
+    return False, rec
+
+
+def parse_deadline(s):
+    try:
+        return K.fmt_ts(K.parse_ts(s))
+    except ValueError:
+        K.die(f"not an ISO time: {s!r} (example 2027-01-05T12:00:00Z)", 1)
+
+
+def proof_hashes(proof):
+    if not isinstance(proof, dict):
+        return set()
+    out = {proof.get("sha256")} - {None}
+    for extra in proof.get("also") or []:
+        out |= proof_hashes(extra)
+    return out
+
+
+def fmt_job(j, jobs):
+    s = f"{j['id']} [{j['status']}] {j['owner']}/{j['type']}: {j['title']}"
+    if j["deadline"]:
+        s += f" (due {j['deadline']}"
+        if j["status"] not in ("done", "cancelled") and K.parse_ts(j["deadline"]) < K.now():
+            s += " OVERDUE"
+        s += ")"
+    if j["status"] == "blocked":
+        s += " waits on " + ",".join(K.blocked_by(j, jobs))
+    if j["status"] == "claimed":
+        s += f" by run {j['claimed_by']} since {j['claimed_at']}"
+    return s
+
+
+def wake(newly_ready, cfg):
+    tmpl = cfg.get("wake_command") or ""
+    for j in newly_ready:
+        print(f"  -> now READY for {j['owner']}: {j['id']} {j['title']}")
+        if tmpl:
+            # {owner} and {job} are checked names (letters, digits, _ . @ -).
+            # The title is free text: it is only available as $KIT_TITLE.
+            try:
+                cmd = tmpl.format(owner=shlex.quote(j["owner"]), job=shlex.quote(j["id"]))
+            except (KeyError, IndexError, ValueError) as e:
+                print(f"     wake_command not run: bad template ({e}); use only {{owner}} and {{job}}")
+                K.log_event("wake", job=j["id"], owner=j["owner"], error=f"bad template: {e}")
+                continue
+            env = dict(os.environ, KIT_JOB=j["id"], KIT_OWNER=j["owner"], KIT_TITLE=j["title"])
+            p = subprocess.run(cmd, shell=True, cwd=K.kit_home(), capture_output=True, text=True, env=env)
+            K.log_event("wake", job=j["id"], owner=j["owner"], exit_code=p.returncode)
+            if p.returncode != 0:
+                print(f"     wake_command failed (exit {p.returncode}); owner will see it on next poll")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-job", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add", help="add a job")
+    a.add_argument("--title", required=True)
+    a.add_argument("--owner", required=True)
+    a.add_argument("--type", default="general")
+    a.add_argument("--deps", default="", help="comma-separated job ids")
+    a.add_argument("--done-test", required=True, help="how to check it is done")
+    a.add_argument("--deadline", help="ISO time (UTC)")
+    a.add_argument("--check", help="proof set in advance (file, URL or cmd:...); done runs it")
+    a.add_argument("--id", help="explicit id (default: next J-NNNN)")
+    c = sub.add_parser("claim", help="claim a ready job")
+    c.add_argument("id", nargs="?")
+    c.add_argument("--owner", required=True)
+    c.add_argument("--run-id", required=True)
+    d = sub.add_parser("done", help="close a claimed job with proof")
+    d.add_argument("id")
+    d.add_argument("--run-id", required=True)
+    d.add_argument("--proof", help="file path, http(s) URL, or cmd:<shell command> (optional if the job has --check)")
+    r = sub.add_parser("release", help="give a claimed job back")
+    r.add_argument("id")
+    r.add_argument("--run-id", required=True)
+    r.add_argument("--force", action="store_true", help="release another run's claim (logged; needs --reason)")
+    r.add_argument("--reason", default="")
+    rd = sub.add_parser("redate", help="change a deadline (needs who + why; re-dates are counted)")
+    rd.add_argument("id")
+    rd.add_argument("--deadline", required=True, help="new ISO time (UTC)")
+    rd.add_argument("--by", required=True)
+    rd.add_argument("--reason", required=True)
+    x = sub.add_parser("cancel", help="cancel a job (needs who + why)")
+    x.add_argument("id")
+    x.add_argument("--by", required=True)
+    x.add_argument("--reason", required=True)
+    ls = sub.add_parser("list")
+    ls.add_argument("--status")
+    ls.add_argument("--owner")
+    ls.add_argument("--json", action="store_true")
+    p = sub.add_parser("poll", help="worker helper: show (and optionally claim) my next job")
+    p.add_argument("--owner", required=True)
+    p.add_argument("--run-id")
+    p.add_argument("--claim", action="store_true")
+    sh = sub.add_parser("show")
+    sh.add_argument("id")
+    args = ap.parse_args()
+    cfg = K.load_config()
+
+    if args.cmd == "done":
+        # Check the proof OUTSIDE the store lock (a command may take minutes).
+        jobs = K.load_jobs()
+        j = jobs.get(args.id)
+        if not j:
+            K.die(f"{args.id} not found", 1)
+        if j["status"] != "claimed":
+            K.die(f"{args.id} is {j['status']}; claim it first (durations are measured from the claim)", 1)
+        if j["claimed_by"] != args.run_id:
+            K.log_event("done_refused", job=args.id, run_id=args.run_id,
+                        proof={"error": f"run id does not match the claim ({j['claimed_by']})"})
+            K.die(f"{args.id} was claimed by run {j['claimed_by']}, not {args.run_id}. "
+                  "Only the claiming run can close it (claim it again if that run is gone).", 1)
+        proofs = []
+        if j.get("check"):
+            proofs.append(("job-check", j["check"]))
+        if args.proof:
+            proofs.append(("worker", args.proof))
+        if not proofs:
+            K.die(f"{args.id} has no --check of its own, so --proof is required", 1)
+        records = []
+        for who, pv in proofs:
+            ok, rec = check_proof(pv, cfg, j, jobs)
+            rec["set_by"] = who
+            records.append(rec)
+            if not ok:
+                K.log_event("done_refused", job=args.id, run_id=args.run_id, proof=rec)
+                print(f"REFUSED: proof did not check out: {json.dumps(rec)}")
+                return 1
+        rec = dict(records[0])
+        if len(records) > 1:
+            rec["also"] = records[1:]
+        with K.write_lock("jobs"):
+            j = K.load_jobs().get(args.id)
+            if j["status"] != "claimed" or j["claimed_by"] != args.run_id:
+                K.die(f"{args.id} changed to {j['status']} (run {j['claimed_by']}) while checking proof", 1)
+            emit({"op": "done", "id": args.id, "ts": K.now_s(), "run_id": args.run_id, "proof": rec})
+            after = K.load_jobs()
+        print(f"DONE {args.id} with proof ({rec['kind']}, set by {rec['set_by']})")
+        newly = [x for x in after.values() if x["status"] == "ready" and args.id in x["deps"]]
+        wake(newly, cfg)
+        return 0
+
+    with K.write_lock("jobs"):
+        jobs = K.load_jobs()
+
+        if args.cmd == "add":
+            K.check_name(args.owner, "--owner")
+            K.check_name(args.type, "--type")
+            if args.id:
+                K.check_name(args.id, "--id")
+            deps = [s.strip() for s in args.deps.split(",") if s.strip()]
+            for dep in deps:
+                if dep not in jobs:
+                    K.die(f"unknown dependency {dep}", 1)
+            if args.id:
+                jid = args.id
+                if jid in jobs:
+                    K.die(f"{jid} already exists", 1)
+            else:
+                n = max([int(k.split("-")[1]) for k in jobs if k.startswith("J-") and k[2:].isdigit()] + [0])
+                jid = f"J-{n + 1:04d}"
+            if not K.one_line(args.done_test):
+                K.die("--done-test must not be empty", 1)
+            deadline = parse_deadline(args.deadline) if args.deadline else ""
+            ev = {"op": "add", "id": jid, "ts": K.now_s(), "title": K.one_line(args.title),
+                  "owner": args.owner, "type": args.type, "deps": deps,
+                  "done_test": K.one_line(args.done_test), "deadline": deadline}
+            if args.check:
+                ev["check"] = args.check.strip()
+            emit(ev)
+            st = "ready" if all(jobs[x]["status"] == "done" for x in deps) else "blocked"
+            print(f"{jid} added ({st})")
+            return 0
+
+        if args.cmd in ("claim", "poll"):
+            mine = [j for j in jobs.values() if j["owner"] == args.owner]
+            held = [j for j in mine if j["status"] == "claimed" and not is_stale_claim(j, cfg)]
+            if getattr(args, "id", None):
+                held = [j for j in held if j["id"] == args.id]
+            if held and (args.cmd == "poll" or getattr(args, "id", None)):
+                # A new run of the same owner picks up its own unfinished claim.
+                print("You already hold:")
+                for j in held:
+                    if args.run_id and (args.cmd == "claim" or args.claim) and j["claimed_by"] != args.run_id:
+                        emit({"op": "reclaim", "id": j["id"], "ts": K.now_s(), "run_id": args.run_id,
+                              "old_run": j["claimed_by"]})
+                        j["claimed_by"] = args.run_id
+                        print(f"  (now held by this run {args.run_id}; the claim time is kept)")
+                    print("  " + fmt_job(j, jobs))
+                    print("  done-test: " + j["done_test"])
+                return 0
+            cands = [j for j in mine if j["status"] == "ready" or is_stale_claim(j, cfg)]
+            if getattr(args, "id", None):
+                cands = [j for j in cands if j["id"] == args.id]
+                if not cands:
+                    j = jobs.get(args.id)
+                    if not j:
+                        K.die(f"{args.id} not found", 1)
+                    K.die(f"{args.id} is not claimable by {args.owner}: {fmt_job(j, jobs)}", 1)
+            cands.sort(key=lambda j: (j["deadline"] or "9999", j["created"], j["id"]))
+            if not cands:
+                if args.cmd == "poll":
+                    print(f"nothing ready for {args.owner}")
+                    return 3
+                K.die(f"no ready job for {args.owner}", 1)
+            j = cands[0]
+            if args.cmd == "poll" and not args.claim:
+                print("next: " + fmt_job(j, jobs))
+                print("done-test: " + j["done_test"])
+                return 0
+            if not args.run_id:
+                K.die("--run-id is required to claim", 1)
+            if j["status"] == "claimed":
+                K.log_event("stale_claim_taken", job=j["id"], old_run=j["claimed_by"], new_run=args.run_id)
+            emit({"op": "claim", "id": j["id"], "ts": K.now_s(), "run_id": args.run_id})
+            print(f"CLAIMED {j['id']}: {j['title']}")
+            print("done-test: " + j["done_test"])
+            return 0
+
+        if args.cmd == "release":
+            j = jobs.get(args.id)
+            if not j or j["status"] != "claimed":
+                K.die(f"{args.id} is not claimed", 1)
+            if j["claimed_by"] != args.run_id and not (args.force and args.reason.strip()):
+                K.die(f"{args.id} is held by run {j['claimed_by']}, not {args.run_id}. "
+                      "Use --force --reason to release another run's claim.", 1)
+            ev = {"op": "release", "id": args.id, "ts": K.now_s(), "run_id": args.run_id}
+            if j["claimed_by"] != args.run_id:
+                ev.update(forced=True, holder=j["claimed_by"], reason=K.one_line(args.reason))
+            emit(ev)
+            print(f"RELEASED {args.id}")
+            return 0
+
+        if args.cmd == "redate":
+            j = jobs.get(args.id)
+            if not j:
+                K.die(f"{args.id} not found", 1)
+            if j["status"] in ("done", "cancelled"):
+                K.die(f"{args.id} is already {j['status']}", 1)
+            new = parse_deadline(args.deadline)
+            emit({"op": "redate", "id": args.id, "ts": K.now_s(), "deadline": new, "old": j["deadline"],
+                  "by": K.one_line(args.by), "reason": K.one_line(args.reason)})
+            n = j["redates"] + (1 if j["first_deadline"] and new != j["deadline"] else 0)
+            print(f"REDATED {args.id} to {new} (first deadline {j['first_deadline'] or new}; re-dates so far: {n})")
+            return 0
+
+        if args.cmd == "cancel":
+            j = jobs.get(args.id)
+            if not j:
+                K.die(f"{args.id} not found", 1)
+            if j["status"] in ("done", "cancelled"):
+                K.die(f"{args.id} is already {j['status']}", 1)
+            emit({"op": "cancel", "id": args.id, "ts": K.now_s(), "by": args.by,
+                  "reason": K.one_line(args.reason)})
+            waiting = [x["id"] for x in jobs.values() if args.id in x["deps"]]
+            print(f"CANCELLED {args.id}" + (f". These jobs now can never start: {', '.join(waiting)}" if waiting else ""))
+            return 0
+
+        if args.cmd == "show":
+            j = jobs.get(args.id)
+            if not j:
+                K.die(f"{args.id} not found", 1)
+            print(json.dumps({k: v for k, v in j.items() if k != "history"}, indent=2))
+            return 0
+
+        # list
+        rows = list(jobs.values())
+        if args.status:
+            rows = [j for j in rows if j["status"] == args.status]
+        if args.owner:
+            rows = [j for j in rows if j["owner"] == args.owner]
+        if args.json:
+            print(json.dumps([{k: v for k, v in j.items() if k != "history"} for j in rows], indent=1))
+            return 0
+        if not rows:
+            print("no jobs")
+        for j in rows:
+            print(fmt_job(j, jobs))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""kit-decide: append a decision to state/DECISIONS.md, or list decisions.
+
+DECISIONS.md is append-only. Entries are never edited. A newer decision on
+the same topic wins; the tool records which older one it replaces.
+
+Every entry has: time, who decided, source (where it was said), topic, text.
+
+Examples:
+  kit-decide add --topic hosting --by founder --source "chat, Mon 09:10" \
+                 --text "Use the small server, not the big one."
+  kit-decide add --topic hosting --by founder --source chat --text-file /tmp/d.txt
+  kit-decide list                 # current decision per topic (newest wins)
+  kit-decide list --all           # full history
+  kit-decide list --topic hosting
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+FILE = "DECISIONS.md"
+
+
+def current(entries):
+    """Newest decision per topic."""
+    latest = {}
+    for e in entries:
+        topic = e["meta"].get("topic", "general")
+        latest[topic] = e  # file order = time order (append-only)
+    return latest
+
+
+def text_of(e):
+    out = []
+    for line in e["body"]:
+        s = line.strip()
+        if not s or s.startswith("Replaces:"):
+            continue
+        if s.startswith("Decision:"):
+            s = s[len("Decision:"):].strip()
+        out.append(s)
+    return " ".join(out)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-decide", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add", help="append a decision")
+    a.add_argument("--topic", required=True, help="short key, e.g. hosting, budget, project-x")
+    a.add_argument("--by", required=True, help="who decided (a role, e.g. founder)")
+    a.add_argument("--source", required=True, help="where it was said (channel + time)")
+    a.add_argument("--text")
+    a.add_argument("--text-file")
+    a.add_argument("--at", help="decision time (ISO, UTC); default now")
+    ls = sub.add_parser("list", help="show decisions")
+    ls.add_argument("--topic")
+    ls.add_argument("--all", action="store_true", help="include replaced decisions")
+    args = ap.parse_args()
+
+    fp = K.state(FILE)
+    if args.cmd == "add":
+        text = K.read_text_arg(args.text, args.text_file, "text")
+        topic = K.topic_key(args.topic)
+        with K.write_lock("decisions"):
+            entries = K.parse_entries(fp)
+            eid = K.next_id("D", entries)
+            prev = current(entries).get(topic)
+            meta = {
+                "at": K.clean_ts(args.at, "--at") if args.at else K.now_s(),
+                "by": K.one_line(args.by),
+                "source": K.one_line(args.source),
+                "topic": topic,
+            }
+            if K.clock_overridden():
+                meta["clock"] = "test"
+            body = K.body_lines(text)
+            if not body:
+                K.die("--text is empty")
+            lines = [K.header(eid, meta), "Decision: " + body]
+            if prev:
+                lines.append(f"Replaces: {prev['id']}")
+            K.append_block(fp, "\n".join(lines))
+        print(f"{eid} recorded (topic {topic}{', replaces ' + prev['id'] if prev else ''})")
+        return 0
+
+    entries = K.parse_entries(fp)
+    if args.all:
+        shown = entries
+    else:
+        shown = list(current(entries).values())
+    if args.topic:
+        shown = [e for e in shown if e["meta"].get("topic") == args.topic.lower()]
+    if not shown:
+        print("no decisions")
+        return 0
+    for e in shown:
+        m = e["meta"]
+        print(f"{e['id']} [{m.get('topic')}] {m.get('at')} by {m.get('by')} ({m.get('source')})")
+        print("   " + text_of(e))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

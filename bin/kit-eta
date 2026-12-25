@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""kit-eta: deadline estimates from MEASURED past jobs, not guesses.
+
+Data: every done job in state/jobs.jsonl gives two numbers:
+  work  = claim -> done        (how long the owner takes)
+  wait  = ready -> claim       (how long a ready job waits for its owner)
+
+For an open job the estimate is:
+  start  = latest estimated finish of its dependencies (or now)
+  finish = start + p80(wait) + p80(work)
+using the owner+type history, else the owner's history, else the whole team.
+With fewer than eta.min_samples (default 3) samples the basis is marked WEAK;
+with no data at all the tool gives NO date ("measure first").
+
+Every estimate prints its basis (which history, how many samples), so the
+human can see what a date rests on.
+
+Examples:
+  kit-eta stats                 # median and p80 per owner/type
+  kit-eta job J-0006            # estimate one job (follows dependencies)
+  kit-eta all                   # every open job, flags AT RISK vs deadline
+"""
+
+import argparse
+import datetime as dt
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+
+def samples(jobs):
+    work, wait = {}, {}
+    for j in jobs.values():
+        if j["status"] != "done" or not j["claimed_at"]:
+            continue
+        w = K.hours_between(j["claimed_at"], j["done_at"])
+        keys = [(j["owner"], j["type"]), (j["owner"], "*"), ("*", "*")]
+        for k in keys:
+            work.setdefault(k, []).append(w)
+        if j["ready_at"]:
+            q = max(0.0, K.hours_between(j["ready_at"], j["claimed_at"]))
+            for k in keys:
+                wait.setdefault(k, []).append(q)
+    return work, wait
+
+
+def basis(table, owner, typ, min_n):
+    for k, label in (((owner, typ), f"{owner}/{typ}"), ((owner, "*"), f"{owner}/all types"),
+                     (("*", "*"), f"whole team, FALLBACK: too little {owner} history")):
+        xs = table.get(k, [])
+        if len(xs) >= min_n:
+            return xs, f"{label} n={len(xs)}", False
+    for k, label in (((owner, typ), f"{owner}/{typ}"), ((owner, "*"), f"{owner}/all types"),
+                     (("*", "*"), "whole team")):
+        xs = table.get(k, [])
+        if xs:
+            return xs, f"{label} n={len(xs)} WEAK", True
+    return [], "no history", True
+
+
+def estimate(jid, jobs, work, wait, min_n, memo):
+    if jid in memo:
+        return memo[jid]
+    j = jobs[jid]
+    now = K.now()
+    if j["status"] == "done":
+        r = {"finish": K.parse_ts(j["done_at"]), "basis": "done", "weak": False, "none": False}
+        memo[jid] = r
+        return r
+    if j["status"] == "cancelled":
+        r = {"finish": None, "basis": "cancelled", "weak": False, "none": True}
+        memo[jid] = r
+        return r
+    wk, wk_b, wk_weak = basis(work, j["owner"], j["type"], min_n)
+    if not wk:
+        r = {"finish": None, "basis": "NO BASIS: no finished jobs yet, measure first", "weak": True, "none": True}
+        memo[jid] = r
+        return r
+    p80_work = K.percentile(wk, 80)
+    wt, _, _ = basis(wait, j["owner"], j["type"], min_n)
+    p80_wait = K.percentile(wt, 80) or 0.0
+    notes = []
+    if j["status"] == "claimed":
+        finish = K.parse_ts(j["claimed_at"]) + dt.timedelta(hours=p80_work)
+        if finish < now:
+            notes.append("OVERRUNNING its p80")
+            finish = now
+    else:
+        start = now
+        for d in j["deps"]:
+            de = estimate(d, jobs, work, wait, min_n, memo)
+            if de["none"]:
+                r = {"finish": None, "basis": f"depends on {d}: {de['basis']}", "weak": True, "none": True}
+                memo[jid] = r
+                return r
+            start = max(start, de["finish"])
+        if j["status"] == "ready" and j["ready_at"]:
+            start = max(start, K.parse_ts(j["ready_at"]))
+        finish = start + dt.timedelta(hours=p80_wait + p80_work)
+    b = f"work p80 {K.fmt_h(p80_work)} + wait p80 {K.fmt_h(p80_wait)} ({wk_b})"
+    if notes:
+        b += "; " + "; ".join(notes)
+    r = {"finish": finish, "basis": b, "weak": wk_weak, "none": False}
+    memo[jid] = r
+    return r
+
+
+def line(j, r):
+    if r["none"]:
+        return f"{j['id']} {j['owner']}: {j['title']}\n   ETA: none. {r['basis']}"
+    eta = K.fmt_ts(r["finish"])
+    risk = ""
+    if j["deadline"] and r["finish"] > K.parse_ts(j["deadline"]):
+        risk = f"  AT RISK (deadline {j['deadline']})"
+    return f"{j['id']} {j['owner']}: {j['title']}\n   ETA {eta}{risk}\n   basis: {r['basis']}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-eta", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("stats")
+    jb = sub.add_parser("job")
+    jb.add_argument("id")
+    sub.add_parser("all")
+    args = ap.parse_args()
+    cfg = K.load_config()
+    min_n = int(cfg["eta"]["min_samples"])
+    jobs = K.load_jobs()
+    work, wait = samples(jobs)
+
+    if args.cmd == "stats":
+        if not work:
+            print("no finished jobs yet: no basis for any estimate")
+            return 0
+        print(f"{'owner/type':28} {'n':>3} {'work median':>12} {'work p80':>10} {'wait median':>12}")
+        for k in sorted(work):
+            xs = work[k]
+            ws = wait.get(k, [])
+            label = f"{k[0]}/{k[1]}".replace("*/*", "WHOLE TEAM").replace("/*", "/all")
+            print(f"{label:28} {len(xs):>3} {K.fmt_h(K.median(xs)):>12} {K.fmt_h(K.percentile(xs, 80)):>10} "
+                  f"{K.fmt_h(K.median(ws)):>12}")
+        return 0
+    memo = {}
+    if args.cmd == "job":
+        if args.id not in jobs:
+            K.die(f"{args.id} not found", 1)
+        print(line(jobs[args.id], estimate(args.id, jobs, work, wait, min_n, memo)))
+        return 0
+    open_jobs = [j for j in jobs.values() if j["status"] in ("ready", "blocked", "claimed")]
+    if not open_jobs:
+        print("no open jobs")
+        return 0
+    for j in sorted(open_jobs, key=lambda j: j["id"]):
+        print(line(j, estimate(j["id"], jobs, work, wait, min_n, memo)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

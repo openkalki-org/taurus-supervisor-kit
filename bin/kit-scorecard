@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""kit-scorecard: a report card computed from the records, never from what
+the supervisor says about itself.
+
+Measures over a window (default: the last 24 h):
+  jobs done, and the share done with checked proof + run id. NOTE: every job
+    closed through `kit-job done` has both, so this is 100% unless records
+    were written by hand. It shows the gate was used, not that work is good.
+  the share of done jobs proved by a check the job's author set in advance
+    (`kit-job add --check`), which the worker could not choose
+  "done" attempts refused for bad proof
+  deadlines kept: share of jobs done in the window that had a deadline and
+    met their FIRST deadline (re-dating does not rescue a miss)
+  re-dates in the window; open jobs past their deadline
+  median wait: ready -> claimed, and the oldest ready job nobody has claimed
+    (jobs never picked up do not appear in the median, so both are shown)
+  median work: claimed -> done
+  idle owners: owners with ready work and no claim or done in the window
+  human inbox: open items, oldest age
+  re-asks blocked by kit-check-asked / kit-ask
+  mistakes repeated with no script check yet; mistakes found first by the
+    human (found-by in scorecard.human_finders)
+  size budget (kit-budget)
+  records written with KIT_NOW set (test clock): should be 0 in real use
+
+Writes state/scorecards/<date>.md and .json, and prints the card.
+
+--gate compares the numbers with thresholds in config/go-no-go.json and prints
+GO or NO-GO (exit 0 / 1). Use it for a fixed-length trial: agree the
+thresholds BEFORE the trial starts and do not change them during it.
+An unknown key in the thresholds file (a typo) or a file with no checks is
+an error (exit 2), not a silent pass. A metric with no data (for example no
+deadlines in the window) FAILS its check: no evidence is not a pass.
+
+Examples:
+  kit-scorecard
+  kit-scorecard --hours 72 --gate
+  kit-scorecard --gate --thresholds config/go-no-go.json --no-write
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kitlib as K  # noqa: E402
+
+
+def compute(hours):
+    cfg = K.load_config()
+    end = K.now()
+    start = end - dt.timedelta(hours=hours)
+
+    def inwin(ts):
+        return ts is not None and start <= K.parse_ts(ts) <= end
+
+    jobs = K.load_jobs()
+    done = [j for j in jobs.values() if j["status"] == "done" and inwin(j["done_at"])]
+    with_proof = [j for j in done if j["proof"] and j["proof"].get("kind") and j["run_id"]]
+    with_check = [j for j in with_proof if j["proof"].get("set_by") == "job-check"]
+    with_dl = [j for j in done if j["first_deadline"]]
+    kept = [j for j in with_dl if K.parse_ts(j["done_at"]) <= K.parse_ts(j["first_deadline"])]
+    redates = [ev for j in jobs.values() for ev in j["history"] if ev.get("op") == "redate" and inwin(ev.get("ts"))]
+    clock_over = [ev for j in jobs.values() for ev in j["history"] if ev.get("clock_override") and inwin(ev.get("ts"))]
+    ready_now = [j for j in jobs.values() if j["status"] == "ready" and j["ready_at"]]
+    cancelled = [j for j in jobs.values() if j["status"] == "cancelled" and inwin((j.get("cancel") or {}).get("ts"))]
+    cancelled_late = [j for j in cancelled if j["first_deadline"]
+                      and K.parse_ts(j["cancel"]["ts"]) > K.parse_ts(j["first_deadline"])]
+    oldest_ready = max([K.hours_between(j["ready_at"], K.fmt_ts(end)) for j in ready_now], default=0.0)
+    overdue = [j for j in jobs.values() if j["status"] not in ("done", "cancelled") and j["deadline"]
+               and K.parse_ts(j["deadline"]) < end]
+    claimed_in = [j for j in jobs.values() if inwin(j["claimed_at"]) and j["ready_at"]]
+    waits = [max(0.0, K.hours_between(j["ready_at"], j["claimed_at"])) for j in claimed_in]
+    works = [K.hours_between(j["claimed_at"], j["done_at"]) for j in done if j["claimed_at"]]
+    owners = set(cfg.get("owners", [])) | {j["owner"] for j in jobs.values()}
+    active = set()
+    for j in jobs.values():
+        for ev in j["history"]:
+            if ev.get("op") in ("claim", "done") and inwin(ev.get("ts")):
+                active.add(j["owner"])
+    active |= {j["owner"] for j in jobs.values() if j["status"] == "claimed"}  # busy on a long job
+    has_ready = {j["owner"] for j in jobs.values() if j["status"] == "ready"}
+    idle_with_work = sorted((owners - active) & has_ready)
+    idle_no_work = sorted(owners - active - has_ready)
+
+    events = [e for e in K.read_jsonl(K.state("events.jsonl")) if inwin(e.get("ts"))]
+    refused = [e for e in events if e["kind"] == "done_refused"]
+    reasks = [e for e in events if e["kind"] == "re_ask_blocked"]
+
+    inbox = [e for e in K.parse_entries(K.state("HUMAN-INBOX.md")) if e["meta"].get("status") == "open"]
+    ages = [K.hours_between(e["meta"]["asked"], K.fmt_ts(end)) for e in inbox]
+    mistakes = K.parse_entries(K.state("MISTAKES.md"))
+    open_rep = [e["id"] for e in mistakes if K.seen_count(e["meta"]) >= 2
+                and e["meta"].get("check", "none") == "none"]
+    finders = {x.lower() for x in cfg.get("scorecard", {}).get("human_finders", [])}
+    by_human = [e["id"] for e in mistakes if inwin(e["meta"].get("first"))
+                and finders & set(K.re.findall(r"[a-z0-9]+", e["meta"].get("found-by", "").lower()))]
+
+    import importlib.machinery
+    import importlib.util
+    bpath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit-budget")
+    loader = importlib.machinery.SourceFileLoader("kit_budget", bpath)
+    spec = importlib.util.spec_from_loader("kit_budget", loader)
+    kb = importlib.util.module_from_spec(spec)
+    loader.exec_module(kb)
+    rows, fails = kb.measure()
+    total = next(r[2] for r in rows if r[0] == "TOTAL per run")
+
+    def share(a, b):
+        return round(len(a) / len(b), 3) if b else None
+
+    return {
+        "window_start": K.fmt_ts(start), "window_end": K.fmt_ts(end), "hours": hours,
+        "jobs_done": len(done),
+        "proof_share": share(with_proof, done),
+        "job_check_share": share(with_check, done),
+        "done_refused": len(refused),
+        "deadline_hit_share": share(kept, with_dl),
+        "deadlines_in_window": len(with_dl),
+        "overdue_open": len(overdue),
+        "cancelled": len(cancelled),
+        "cancelled_after_deadline": len(cancelled_late),
+        "redates": len(redates),
+        "median_wait_h": K.median(waits),
+        "oldest_ready_unclaimed_h": round(oldest_ready, 2),
+        "median_work_h": K.median(works),
+        "idle_owners_with_work": idle_with_work,
+        "idle_owners_no_work": idle_no_work,
+        "inbox_open": len(inbox),
+        "inbox_oldest_h": max(ages) if ages else 0.0,
+        "re_asks_blocked": len(reasks),
+        "mistakes_open_repeats": open_rep,
+        "mistakes_found_by_human": by_human,
+        "clock_override_records": len(clock_over),
+        "budget_ok": not fails,
+        "budget_total_chars": total,
+        "budget_fails": fails,
+    }
+
+
+def render(s):
+    def pct(x):
+        return "n/a" if x is None else f"{x * 100:.0f}%"
+    lines = [
+        f"# Scorecard {s['window_start']} -> {s['window_end']} ({s['hours']} h)",
+        "(computed from state/ records; nothing here is self-reported)",
+        f"- Jobs done: {s['jobs_done']}; with checked proof + run id: {pct(s['proof_share'])}; "
+        f"proved by the job's own preset check: {pct(s['job_check_share'])}",
+        f"- 'Done' refused for bad proof: {s['done_refused']}",
+        f"- Deadlines kept (first deadline): {pct(s['deadline_hit_share'])} of {s['deadlines_in_window']}; "
+        f"re-dates: {s['redates']}; open jobs past deadline: {s['overdue_open']}; "
+        f"cancelled: {s['cancelled']} ({s['cancelled_after_deadline']} after their deadline)",
+        f"- Median wait ready->claimed: {K.fmt_h(s['median_wait_h'])}; oldest ready job not claimed: "
+        f"{K.fmt_h(s['oldest_ready_unclaimed_h'])}; median work: {K.fmt_h(s['median_work_h'])}",
+        f"- Idle owners WITH ready work: {', '.join(s['idle_owners_with_work']) or 'none'}",
+        f"- Idle owners, no work queued: {', '.join(s['idle_owners_no_work']) or 'none'}",
+        f"- Human inbox: {s['inbox_open']} open, oldest {K.fmt_h(s['inbox_oldest_h'])}",
+        f"- Re-asks blocked: {s['re_asks_blocked']}",
+        f"- Repeated mistakes with no script check: {', '.join(s['mistakes_open_repeats']) or 'none'}",
+        f"- Mistakes found first by the human: {', '.join(s['mistakes_found_by_human']) or 'none'}",
+        f"- Size budget: {'OK' if s['budget_ok'] else 'FAIL'} ({s['budget_total_chars']:,} chars per run)",
+    ]
+    if s["clock_override_records"]:
+        lines.append(f"- WARNING: {s['clock_override_records']} records written with KIT_NOW set (test clock)")
+    return "\n".join(lines) + "\n"
+
+
+CHECKS = [
+    ("min_jobs_done", "jobs_done", lambda v, t: v >= t),
+    ("min_proof_share", "proof_share", lambda v, t: v is not None and v >= t),
+    ("min_job_check_share", "job_check_share", lambda v, t: v is not None and v >= t),
+    ("min_deadline_hit_share", "deadline_hit_share", lambda v, t: v is not None and v >= t),
+    ("max_redates", "redates", lambda v, t: v <= t),
+    ("max_overdue_open", "overdue_open", lambda v, t: v <= t),
+    ("max_cancelled_after_deadline", "cancelled_after_deadline", lambda v, t: v <= t),
+    ("max_median_wait_h", "median_wait_h", lambda v, t: v is not None and v <= t),
+    ("max_ready_unclaimed_h", "oldest_ready_unclaimed_h", lambda v, t: v <= t),
+    ("max_idle_owners_with_work", "idle_owners_with_work", lambda v, t: len(v) <= t),
+    ("max_inbox_oldest_h", "inbox_oldest_h", lambda v, t: v <= t),
+    ("max_open_mistake_repeats", "mistakes_open_repeats", lambda v, t: len(v) <= t),
+    ("max_found_by_human", "mistakes_found_by_human", lambda v, t: len(v) <= t),
+    ("max_clock_override_records", "clock_override_records", lambda v, t: v <= t),
+    ("budget_ok", "budget_ok", lambda v, t: (not t) or v),
+]
+
+
+def gate(s, thresholds):
+    res = []
+    for key, metric, fn in CHECKS:
+        if key not in thresholds:
+            continue
+        v = s[metric]
+        ok = fn(v, thresholds[key])
+        res.append((key, thresholds[key], round(v, 2) if isinstance(v, float) else v, ok))
+    return res
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="kit-scorecard", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hours", type=float, default=24)
+    ap.add_argument("--gate", action="store_true", help="GO / NO-GO against thresholds")
+    ap.add_argument("--thresholds", default="config/go-no-go.json")
+    ap.add_argument("--no-write", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+    s = compute(args.hours)
+    text = render(s)
+    code = 0
+    if args.gate:
+        tp = args.thresholds if os.path.isabs(args.thresholds) else K.path(args.thresholds)
+        try:
+            with open(tp, encoding="utf-8") as f:
+                raw = json.load(f)
+            th = {k: v for k, v in raw.items() if not k.startswith("_")}
+        except (OSError, ValueError, AttributeError) as e:
+            K.die(f"cannot read thresholds {tp}: {e}", 2)
+        for k, v in th.items():
+            if k == "budget_ok":
+                if v is not True:
+                    K.die("budget_ok must be true (a gate that ignores the budget should drop the line)", 2)
+            elif isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0:
+                K.die(f"threshold {k} must be a number >= 0, not {v!r}", 2)
+        if th.get("min_jobs_done", 0) < 1:
+            K.die("the gate needs min_jobs_done >= 1: with no work done there is nothing to judge", 2)
+        known = {c[0] for c in CHECKS}
+        unknown = sorted(set(th) - known)
+        if unknown:
+            K.die(f"unknown threshold(s) in {tp}: {', '.join(unknown)}. Known: {', '.join(sorted(known))}", 2)
+        if not th:
+            K.die(f"no thresholds in {tp}: a gate with no checks cannot say GO", 2)
+        res = gate(s, th)
+        text += "\n## Go / no-go (" + os.path.relpath(tp, K.kit_home()) + ")\n"
+        for key, t, v, ok in res:
+            text += f"- {'PASS' if ok else 'FAIL'} {key}: threshold {t}, actual {v}\n"
+        verdict = all(r[3] for r in res)
+        text += f"VERDICT: {'GO' if verdict else 'NO-GO'}\n"
+        s["gate"] = {"verdict": "GO" if verdict else "NO-GO",
+                     "checks": [{"key": k, "threshold": t, "actual": v, "pass": ok} for k, t, v, ok in res]}
+        code = 0 if verdict else 1
+    if not args.no_write:
+        d = K.state("scorecards")
+        os.makedirs(d, exist_ok=True)
+        stem = os.path.join(d, K.now_s()[:10])
+        with open(stem + ".md", "w", encoding="utf-8") as f:
+            f.write(text)
+        with open(stem + ".json", "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=1)
+    print(json.dumps(s, indent=1) if args.json else text, end="" if not args.json else "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

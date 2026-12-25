@@ -1,0 +1,138 @@
+
+### Mon 09:00  The founder sets a goal. The supervisor writes the card and the jobs.
+D-0001 recorded (topic note-scope)
+J-0001 added (ready)
+J-0002 added (blocked)
+J-0003 added (blocked)
+J-0004 added (blocked)
+J-0005 added (blocked)
+J-0006 added (blocked)
+
+### Mon 09:05  Workers poll on their own schedules. Only the researcher has ready work.
+- researcher:
+next: J-0001 [ready] researcher/research: Gather the test facts
+done-test: out/facts.md lists every test with its result
+  (exit 0)
+- writer:
+nothing ready for writer
+  (exit 3)
+- checker:
+nothing ready for checker
+  (exit 3)
+
+### Mon 09:10  The researcher claims J-0001; it tries to close it early, with no file. Refused.
+CLAIMED J-0001: Gather the test facts
+done-test: out/facts.md lists every test with its result
+REFUSED: proof did not check out: {"value": "out/facts.md", "checked_at": "2027-01-04T09:10:00Z", "kind": "file", "error": "file missing or empty", "set_by": "worker"}
+M-0001 logged (seen 1). If it happens again, it must become a script check.
+
+### Mon 09:50  Facts written. J-0001 done; J-0002 and J-0004 become ready at once (no supervisor needed).
+DONE J-0001 with proof (file, set by worker)
+  -> now READY for writer: J-0002 Outline the note
+  -> now READY for researcher: J-0004 Make the results chart
+
+### Mon 10:00  Writer and researcher work in parallel.
+CLAIMED J-0002: Outline the note
+done-test: out/outline.md has 5-8 headings
+CLAIMED J-0004: Make the results chart
+done-test: out/chart.svg exists
+DONE J-0002 with proof (cmd, set by job-check)
+  -> now READY for writer: J-0003 Draft the note
+DONE J-0004 with proof (file, set by worker)
+
+### Mon 11:35  The supervisor needs the founder. It checks the record first.
+FOUND possible match. Read it; if it answers your question, do not ask again:
+  D-0001 decision [note-scope] 2027-01-04T09:00:00Z by founder (CURRENT, match 1.0)
+     Decision: One 2-page note on our test results. Publish by Wed 18:00.
+     NOT in this entry: long
+  (exit 0: already answered, so no question is sent)
+NOT FOUND: no decision or open question matches. You may ask.
+  (exit 1: new question)
+Q-0001 added. If no answer by 2027-01-04T15:35:00Z, the default applies.
+
+### Mon 12:00  The writer drafts the note (an hour of work).
+CLAIMED J-0003: Draft the note
+done-test: out/note.md is 600-900 words
+DONE J-0003 with proof (cmd, set by job-check)
+  -> now READY for checker: J-0005 Check draft and chart
+
+### Mon 13:05  ETA for publishing, from measured durations (4 jobs done: the basis is still thin).
+owner/type                     n  work median   work p80  wait median
+WHOLE TEAM                     4       50 min      1.5 h       10 min
+researcher/all                 2        1.1 h      1.5 h       10 min
+researcher/chart               1        1.5 h      1.5 h       10 min
+researcher/research            1       40 min     40 min       10 min
+writer/all                     2       50 min      1.0 h       45 min
+writer/draft                   1        1.0 h      1.0 h        1.3 h
+writer/outline                 1       40 min     40 min       10 min
+J-0006 writer: Publish the note
+   ETA 2027-01-04T18:45:00Z
+   basis: work p80 1.5 h + wait p80 1.3 h (whole team, FALLBACK: too little writer history n=4)
+
+### Mon 15:40  Founder silent for 4 h. The default (A) applies and becomes a decision.
+defaults applied: Q-0001->D-0002
+
+### Mon 16:00  Checker reviews. Publish follows.
+CLAIMED J-0005: Check draft and chart
+done-test: out/review.md says PASS
+DONE J-0005 with proof (cmd, set by job-check)
+  -> now READY for writer: J-0006 Publish the note
+CLAIMED J-0006: Publish the note
+done-test: out/published.txt has the final path
+DONE J-0006 with proof (file, set by worker)
+
+### Mon 17:05  Start-of-run brief for the next supervisor run
+# Brief 2027-01-04T17:05:00Z (from records in <demo-dir>/team)
+## Decisions in force (2 topics, 2 entries)
+- D-0002 [test-b] 2027-01-04T15:40:00Z default (human silent): Should the note name test B as a failure? -> A
+- D-0001 [note-scope] 2027-01-04T09:00:00Z founder: One 2-page note on our test results. Publish by Wed 18:00.
+## Human inbox: 0 open
+## Jobs: done 6
+## Project cards: 1 (0 need attention)
+## Mistakes: 1 logged, 0 repeated, 0 OPEN (repeat with no script check)
+## Locks held: none
+## Pending messages: 0
+## Size: prompt + auto-loaded = 2,897 / 8,000 chars (ok)
+
+### Mon 17:10  Daily scorecard and go/no-go (thresholds in config/go-no-go.json)
+# Scorecard 2027-01-04T05:05:00Z -> 2027-01-04T17:05:00Z (12.0 h)
+(computed from state/ records; nothing here is self-reported)
+- Jobs done: 6; with checked proof + run id: 100%; proved by the job's own preset check: 50%
+- 'Done' refused for bad proof: 1
+- Deadlines kept (first deadline): 100% of 2; re-dates: 0; open jobs past deadline: 0; cancelled: 0 (0 after their deadline)
+- Median wait ready->claimed: 12 min; oldest ready job not claimed: 0 min; median work: 40 min
+- Idle owners WITH ready work: none
+- Idle owners, no work queued: none
+- Human inbox: 0 open, oldest 0 min
+- Re-asks blocked: 1
+- Repeated mistakes with no script check: none
+- Mistakes found first by the human: none
+- Size budget: OK (2,897 chars per run)
+- WARNING: 18 records written with KIT_NOW set (test clock)
+
+## Go / no-go (config/go-no-go.json)
+- PASS min_jobs_done: threshold 5, actual 6
+- PASS min_proof_share: threshold 1.0, actual 1.0
+- PASS min_job_check_share: threshold 0.5, actual 0.5
+- PASS min_deadline_hit_share: threshold 0.8, actual 1.0
+- PASS max_redates: threshold 2, actual 0
+- PASS max_overdue_open: threshold 0, actual 0
+- PASS max_median_wait_h: threshold 2, actual 0.21
+- PASS max_ready_unclaimed_h: threshold 4, actual 0.0
+- PASS max_idle_owners_with_work: threshold 0, actual []
+- PASS max_inbox_oldest_h: threshold 24, actual 0.0
+- PASS max_open_mistake_repeats: threshold 0, actual []
+- PASS budget_ok: threshold True, actual True
+VERDICT: GO
+(exit 0)
+prompt               state/SUPERVISOR-PROMPT.md                 2,861 / 4,000
+auto-loaded          <demo-dir>/MEMORY.md        36 
+auto-loaded total                                                  36 / 4,000
+TOTAL per run                                                   2,897 / 8,000
+card                 state/projects/results-note.md               340 / 800
+brief (untruncated)  kit-brief                                    596 / 6,000
+WARNING: prompt state/SUPERVISOR-PROMPT.md still has {{...}} placeholders: fill them in before use
+BUDGET: OK
+scanned 12 files: 0 possible secret(s)
+
+Demo folder: <demo-dir>/team
